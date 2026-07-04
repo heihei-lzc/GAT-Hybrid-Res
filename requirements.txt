@@ -1,0 +1,8 @@
+numpy==1.26.4
+pillow
+matplotlib>=3.7.0
+tqdm
+torch
+torchvision
+torch-geometric
+flask>=3.0.0

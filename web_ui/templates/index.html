@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>裂缝检测 · 控制台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Crack Lab</h1>
+      <span class="tag">detection / det+cls</span>
+    </header>
+
+    <form id="f" class="grid">
+      <div class="card">
+        <h2>任务</h2>
+        <div class="row">
+          <label class="opt"><input type="radio" name="task" value="det" checked /> 仅裂缝检测</label>
+          <label class="opt"><input type="radio" name="task" value="det_cls" /> 检测 + 整图分类</label>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>输入</h2>
+        <div class="row">
+          <label class="opt"><input type="radio" name="input_mode" value="single" checked /> 单张图片</label>
+          <label class="opt"><input type="radio" name="input_mode" value="folder_upload" /> 上传多图（文件夹）</label>
+        </div>
+        <div id="single_block" class="field" style="margin-top:14px">
+          <span>选择图片</span>
+          <input type="file" name="file" id="file" accept="image/*" />
+        </div>
+        <div id="upload_block" class="field" style="margin-top:14px;display:none">
+          <span>选择文件夹</span>
+          <input type="file" name="files" id="files" multiple webkitdirectory />
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>模型</h2>
+        <div class="row" style="align-items:flex-start">
+          <div class="field">
+            <span>检测权重 model.pt</span>
+            <select name="det_weights" id="det_weights"></select>
+          </div>
+          <div class="field" id="cls_wrap">
+            <span>分类权重 model_cls.pt</span>
+            <select name="cls_weights" id="cls_weights"></select>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>参数</h2>
+        <div class="row">
+          <div class="field">
+            <span>threshold</span>
+            <input type="number" name="threshold" id="threshold" value="0.95" step="0.01" min="0" max="1" />
+          </div>
+          <div class="field">
+            <span>connectivity</span>
+            <select name="connectivity" id="connectivity">
+              <option value="">自动（读 checkpoint）</option>
+              <option value="4">4</option>
+              <option value="8" selected>8</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <button type="submit" class="btn" id="btn">运行</button>
+      </div>
+    </form>
+
+    <div id="progress_wrap" class="progress-wrap" hidden>
+      <div class="progress-label">
+        <strong id="prog_pct">0%</strong>
+        <span id="prog_detail">0 / 1 张</span>
+      </div>
+      <div class="progress-track"><div class="progress-fill" id="prog_fill"></div></div>
+    </div>
+
+    <div id="log"></div>
+    <div class="links" id="links"></div>
+
+    <div id="result_preview" class="card result-preview" hidden>
+      <h2>运行结果预览</h2>
+      <div id="result_preview_inner" class="result-preview-inner"></div>
+    </div>
+
+    <div id="metrics_preview" class="card metrics-preview" hidden>
+      <h2>模型评估指标</h2>
+      <div id="metrics_preview_inner" class="metrics-preview-inner"></div>
+    </div>
+  </div>
+
+  <script>
+    const f = document.getElementById("f");
+    const log = document.getElementById("log");
+    const links = document.getElementById("links");
+    const btn = document.getElementById("btn");
+    const resultPreview = document.getElementById("result_preview");
+    const resultPreviewInner = document.getElementById("result_preview_inner");
+    const metricsPreview = document.getElementById("metrics_preview");
+    const metricsPreviewInner = document.getElementById("metrics_preview_inner");
+
+    function setInputMode() {
+      const m = document.querySelector('input[name="input_mode"]:checked').value;
+      document.getElementById("single_block").style.display = m === "single" ? "block" : "none";
+      document.getElementById("upload_block").style.display = m === "folder_upload" ? "block" : "none";
+    }
+    document.querySelectorAll('input[name="input_mode"]').forEach((r) => r.addEventListener("change", setInputMode));
+    setInputMode();
+
+    function setTask() {
+      const t = document.querySelector('input[name="task"]:checked').value;
+      const cls = document.getElementById("cls_wrap");
+      cls.style.opacity = t === "det_cls" ? "1" : "0.45";
+    }
+    document.querySelectorAll('input[name="task"]').forEach((r) => r.addEventListener("change", setTask));
+    setTask();
+
+    async function loadModels() {
+      const r = await fetch("/api/models");
+      const j = await r.json();
+      const ds = document.getElementById("det_weights");
+      const cs = document.getElementById("cls_weights");
+      ds.innerHTML = "";
+      cs.innerHTML = "";
+      j.det.forEach((p) => {
+        const o = document.createElement("option");
+        o.value = p;
+        o.textContent = p;
+        ds.appendChild(o);
+      });
+      j.cls.forEach((p) => {
+        const o = document.createElement("option");
+        o.value = p;
+        o.textContent = p;
+        cs.appendChild(o);
+      });
+      if (!j.det.length) ds.innerHTML = "<option value=\"\">（未扫描到 runs/*/model.pt）</option>";
+      if (!j.cls.length) cs.innerHTML = "<option value=\"\">（未扫描到 runs_cls/*/model_cls.pt）</option>";
+    }
+    loadModels();
+
+    /** 仅预览 .jpg/.jpeg（推理输出的叠加可视化图）；凡后缀匹配即展示 */
+    function renderResultPreview(files) {
+      resultPreviewInner.innerHTML = "";
+      if (!files || !files.length) {
+        resultPreview.hidden = true;
+        return;
+      }
+
+      const jpgs = files
+        .filter((rel) => /\.jpe?g$/i.test((rel.split("/").pop() || rel)))
+        .sort((a, b) => {
+          const fa = (a.split("/").pop() || "").toLowerCase();
+          const fb = (b.split("/").pop() || "").toLowerCase();
+          return fa.localeCompare(fb);
+        });
+
+      if (!jpgs.length) {
+        resultPreview.hidden = true;
+        return;
+      }
+
+      const maxPreview = 24;
+      const show = jpgs.slice(0, maxPreview);
+      const frag = document.createDocumentFragment();
+
+      if (jpgs.length > maxPreview) {
+        const note = document.createElement("p");
+        note.className = "result-preview-truncate";
+        note.textContent =
+          "共 " +
+          jpgs.length +
+          " 张 .jpg，此处预览前 " +
+          maxPreview +
+          " 张；其余请用上方链接打开。";
+        frag.appendChild(note);
+      }
+
+      const grid = document.createElement("div");
+      grid.className = "result-jpg-grid";
+
+      for (const rel of show) {
+        const fn = rel.split("/").pop() || rel;
+        const url = "/results/" + rel;
+        const item = document.createElement("div");
+        item.className = "result-jpg-item";
+        const cap = document.createElement("div");
+        cap.className = "result-item-cap";
+        const a = document.createElement("a");
+        a.href = url;
+        a.target = "_blank";
+        a.rel = "noopener";
+        a.textContent = fn;
+        cap.appendChild(a);
+        const img = document.createElement("img");
+        img.src = url;
+        img.alt = fn;
+        img.loading = "lazy";
+        img.decoding = "async";
+        item.appendChild(cap);
+        item.appendChild(img);
+        grid.appendChild(item);
+      }
+
+      frag.appendChild(grid);
+      resultPreviewInner.appendChild(frag);
+      resultPreview.hidden = false;
+    }
+
+    /** 所选权重目录下的训练评估 PNG，展示在运行结果之后 */
+    async function renderMetricsPreview(detW, clsW, taskV) {
+      metricsPreviewInner.innerHTML = "";
+      metricsPreview.hidden = true;
+      if (!detW) return;
+
+      const params = new URLSearchParams();
+      params.set("det", detW);
+      if (taskV === "det_cls" && clsW) params.set("cls", clsW);
+
+      let j;
+      try {
+        const r = await fetch("/api/metrics_pngs?" + params.toString());
+        if (!r.ok) return;
+        j = await r.json();
+      } catch {
+        return;
+      }
+
+      const detPngs = j.det_pngs || [];
+      const clsPngs = j.cls_pngs || [];
+      const detText = String(j.det_metrics_text || "").trim();
+      const clsText = String(j.cls_metrics_text || "").trim();
+      const needCls = taskV === "det_cls";
+      if (
+        !detPngs.length &&
+        !(needCls && clsPngs.length) &&
+        !detText &&
+        !(needCls && clsText)
+      ) {
+        return;
+      }
+
+      const frag = document.createDocumentFragment();
+
+      function section(title, paths, textBlock) {
+        const tb = String(textBlock || "").trim();
+        const hasImg = paths && paths.length > 0;
+        if (!tb && !hasImg) return;
+        const sec = document.createElement("div");
+        sec.className = "metrics-section";
+        const h = document.createElement("h3");
+        h.className = "metrics-section-title";
+        h.textContent = title;
+        sec.appendChild(h);
+        if (tb) {
+          const pre = document.createElement("pre");
+          pre.className = "metrics-text-body";
+          pre.textContent = tb;
+          sec.appendChild(pre);
+        }
+        if (hasImg) {
+          const stack = document.createElement("div");
+          stack.className = "metrics-png-stack";
+          for (const rel of paths) {
+            const fn = rel.split("/").pop() || rel;
+            const url = "/metrics_png/" + encodeURI(rel);
+            const item = document.createElement("div");
+            item.className = "metrics-png-item";
+            const cap = document.createElement("div");
+            cap.className = "metrics-png-cap";
+            const a = document.createElement("a");
+            a.href = url;
+            a.target = "_blank";
+            a.rel = "noopener";
+            a.textContent = fn;
+            cap.appendChild(a);
+            const img = document.createElement("img");
+            img.src = url;
+            img.alt = fn;
+            img.loading = "lazy";
+            img.decoding = "async";
+            item.appendChild(cap);
+            item.appendChild(img);
+            stack.appendChild(item);
+          }
+          sec.appendChild(stack);
+        }
+        frag.appendChild(sec);
+      }
+
+      section("检测模型", detPngs, detText);
+      if (needCls) section("分类模型", clsPngs, clsText);
+
+      metricsPreviewInner.appendChild(frag);
+      metricsPreview.hidden = false;
+    }
+
+    async function waitJob(jobId) {
+      const wrap = document.getElementById("progress_wrap");
+      const fill = document.getElementById("prog_fill");
+      const pctEl = document.getElementById("prog_pct");
+      const detEl = document.getElementById("prog_detail");
+      let lastLog = "";
+      let stall = 0;
+      let lastP = -1;
+      let lastC = -1;
+      while (true) {
+        const r = await fetch("/api/jobs/" + jobId);
+        if (!r.ok) throw new Error("无法读取任务状态");
+        const j = await r.json();
+        wrap.classList.toggle("err", j.status === "error");
+        const p = Math.max(0, Math.min(100, Number(j.progress_pct) || 0));
+        const cur = j.current || 0;
+        if (p === lastP && cur === lastC) stall += 1;
+        else stall = 0;
+        lastP = p;
+        lastC = cur;
+        fill.style.width = p + "%";
+        pctEl.textContent = p + "%";
+        detEl.textContent = cur + " / " + (j.total || 1) + " 张";
+        const lg = j.log || "";
+        if (lg !== lastLog) {
+          log.textContent = lg;
+          lastLog = lg;
+        }
+        if (j.done) return j;
+        const delay = stall > 4 ? 900 : 400;
+        await new Promise((x) => setTimeout(x, delay));
+      }
+    }
+
+    f.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      log.className = "";
+      log.textContent = "排队中…";
+      links.innerHTML = "";
+      resultPreview.hidden = true;
+      resultPreviewInner.innerHTML = "";
+      metricsPreview.hidden = true;
+      metricsPreviewInner.innerHTML = "";
+      btn.disabled = true;
+      const wrap = document.getElementById("progress_wrap");
+      const fill = document.getElementById("prog_fill");
+      wrap.hidden = false;
+      wrap.classList.remove("err");
+      fill.style.width = "0%";
+      document.getElementById("prog_pct").textContent = "0%";
+      const fd = new FormData();
+      fd.append("task", document.querySelector('input[name="task"]:checked').value);
+      fd.append("input_mode", document.querySelector('input[name="input_mode"]:checked').value);
+      fd.append("threshold", document.getElementById("threshold").value);
+      fd.append("connectivity", document.getElementById("connectivity").value);
+      const detW = document.getElementById("det_weights").value.trim();
+      const clsW = document.getElementById("cls_weights").value.trim();
+      const taskV = document.querySelector('input[name="task"]:checked').value;
+      if (!detW) {
+        log.className = "err";
+        log.textContent = "请在下拉框中选择检测权重";
+        btn.disabled = false;
+        wrap.hidden = true;
+        return;
+      }
+      if (taskV === "det_cls" && !clsW) {
+        log.className = "err";
+        log.textContent = "检测+分类需在下拉框中选择分类权重";
+        btn.disabled = false;
+        wrap.hidden = true;
+        return;
+      }
+      fd.append("det_weights", detW);
+      fd.append("cls_weights", clsW);
+
+      const im = document.querySelector('input[name="input_mode"]:checked').value;
+      if (im === "single") {
+        const file = document.getElementById("file").files[0];
+        if (!file) {
+          log.className = "err";
+          log.textContent = "请选择一张图片。";
+          btn.disabled = false;
+          wrap.hidden = true;
+          return;
+        }
+        fd.append("file", file);
+      } else {
+        const fl = document.getElementById("files").files;
+        if (!fl.length) {
+          log.className = "err";
+          log.textContent = "请选择文件夹上传。";
+          btn.disabled = false;
+          wrap.hidden = true;
+          return;
+        }
+        for (let i = 0; i < fl.length; i++) fd.append("files", fl[i]);
+      }
+
+      try {
+        const r = await fetch("/api/jobs", { method: "POST", body: fd });
+        const j = await r.json();
+        if (!j.ok) {
+          log.className = "err";
+          log.textContent = j.error || "失败";
+          wrap.hidden = true;
+        } else {
+          const jobId = j.job_id;
+          log.textContent = "推理进行中…";
+          const st = await waitJob(jobId);
+          wrap.classList.toggle("err", !st.ok);
+          if (!st.ok) {
+            log.className = "err";
+            log.textContent = st.error || st.log || "失败";
+          } else {
+            log.className = "";
+            log.textContent = st.log || "完成";
+          }
+          (st.files || []).forEach((rel) => {
+            const a = document.createElement("a");
+            a.href = "/results/" + rel;
+            a.textContent = rel.split("/").pop();
+            a.target = "_blank";
+            links.appendChild(a);
+          });
+          const metricsPromise = st.ok ? renderMetricsPreview(detW, clsW, taskV) : Promise.resolve();
+          renderResultPreview(st.files || []);
+          await metricsPromise;
+        }
+      } catch (err) {
+        log.className = "err";
+        log.textContent = String(err);
+        document.getElementById("progress_wrap").hidden = true;
+      }
+      btn.disabled = false;
+    });
+  </script>
+</body>
+</html>
